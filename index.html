@@ -55,6 +55,8 @@ a{color:var(--hi)}
 <button id="save">Save setup</button>
 </details>
 
+<h2>Your clips</h2>
+<div id="clips">Finished clips play here.</div>
 <h2>Your runs</h2>
 <div id="runs">Add your GitHub setup to see runs.</div>
 </main>
@@ -83,11 +85,30 @@ function link(parent, text, href) {
   parent.append(a);
 }
 
+let shown = '';
+async function loadClips() {
+  const list = await api('/releases?per_page=5');
+  const files = list.flatMap(r => r.assets.filter(a => a.name.endsWith('.mp4')));
+  const key = files.map(a => a.id).join();
+  if (!files.length || key === shown) return; // don't restart a playing video
+  shown = key;
+  $('clips').replaceChildren(...files.map(a => {
+    const box = document.createElement('div'); box.className = 'run';
+    const v = document.createElement('video');
+    v.src = a.browser_download_url; v.controls = true; v.playsInline = true;
+    v.preload = 'metadata'; v.style.width = '100%';
+    box.append(v, a.name, document.createElement('br'));
+    link(box, 'Download', a.browser_download_url);
+    return box;
+  }));
+}
+
 let timer;
 async function refresh() {
   clearTimeout(timer);
   if (!ready()) return;
   try {
+    await loadClips();
     const { workflow_runs } = await api(workflow() + '/runs?per_page=5');
     const boxes = await Promise.all(workflow_runs.map(async run => {
       const box = document.createElement('div');
