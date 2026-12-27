@@ -35,9 +35,11 @@ on:
 jobs:
   clip:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     timeout-minutes: 120
     env:
-      MODEL: ${{ inputs.model || 'qwen2.5:7b' }}
+      MODEL: qwen2.5:3b
       USE_PHONE: ${{ secrets.PHONE_IP != '' }}
     steps:
       - uses: actions/setup-python@v5
@@ -123,7 +125,7 @@ jobs:
           MODEL = os.environ.get("MODEL", "qwen2.5:7b")
           MIN_SCORE = int(os.environ.get("MIN_SCORE") or 30)
           MIN_LEN, MAX_LEN = 30, 57  # plus up to 3s for the laugh, so under 60s  # clip length in seconds
-          STYLE = os.environ.get("STYLE") or "auto"
+          STYLE = "blur"
           SUBS_MODE = os.environ.get("HAS_SUBS") or "auto"
           work, out = Path("work"), Path("out")
           work.mkdir(exist_ok=True)
@@ -159,7 +161,7 @@ jobs:
           LANG = None  # auto-detect
           speech = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8")
           HEAR = dict(word_timestamps=True, vad_filter=True, condition_on_previous_text=False,
-                      language=LANG)
+                      language=LANG, beam_size=1)
           segments, info = speech.transcribe(str(video), **HEAR)
           HEAR["language"] = info.language
           log(f"Language: {info.language}")
@@ -261,7 +263,7 @@ jobs:
                               "return an empty list. Copy sentences exactly. Reply only with JSON: "
                               '{"clips":[{"first":"first sentence","last":"last sentence","title":"max 6 words",'
                               '"reason":"why it is funny"}]}\n\n' + text)
-                  for c in reply["clips"][:5]:
+                  for c in reply["clips"][:2]:
                       i = find(str(c.get("first", "")), ids)
                       j = find(str(c.get("last", "")), ids)
                       if i is None:
@@ -279,7 +281,7 @@ jobs:
               for t, _ in sorted(items, key=lambda x: -x[1]):
                   if all(abs(t - u) > 60 for u in chosen):
                       chosen.append(t)
-              return chosen[:5]
+              return chosen[:3]
 
           peaks = [((x + y) / 2, v) for x, y, v in heat if x > 20]  # intros are always replayed
           for t in best_times(peaks) + best_times(marks):
@@ -332,7 +334,7 @@ jobs:
           found = sorted(unique, key=lambda c: c["a"])
 
           log("STEP 4/5: Scoring how funny each moment is")
-          PARTS = {"punchline": 35, "surprise": 25, "hook": 15, "setup": 15, "relatable": 10}
+          PARTS = {"punchline": 25, "surprise": 20, "hook": 30, "setup": 15, "relatable": 10}
           # Listen for audience reactions and excited voices
           import wave
           import numpy as np
@@ -355,7 +357,7 @@ jobs:
 
           def reactions(a, b):
               # Include 4 seconds after the clip, where the laugh usually lands
-              part = sound[int(words[a][0] * 16000):int((words[b][1] + 4) * 16000)]
+              part = sound[int(max(words[b][1] - 6, words[a][0]) * 16000):int((words[b][1] + 4) * 16000)]
               laugh = crowd = 0.0
               for i in range(0, len(part), 5 * 16000):
                   window = part[i:i + 5 * 16000]
@@ -401,7 +403,7 @@ jobs:
           (out / "scores.json").write_text(json.dumps(found, indent=2, ensure_ascii=False, default=float), encoding="utf-8")
           picks = []
           for c in sorted(found, key=lambda c: -c["score"]):
-              if c["score"] >= MIN_SCORE and all(c["b"] < p["a"] or c["a"] > p["b"] for p in picks):
+              if len(picks) < 5 and c["score"] >= MIN_SCORE and all(c["b"] < p["a"] or c["a"] > p["b"] for p in picks):
                   picks.append(c)
           if not picks:
               log(f"Nothing scored {MIN_SCORE} or more, so no clips were made. See scores.json.")
@@ -619,7 +621,7 @@ jobs:
               name = out / f"{rank:02}_score{c['score']}.mp4"
               subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", str(start), "-t", str(end - start),
                               "-i", str(video), "-filter_complex", ";".join(graph), "-map", "[v]", "-map", "[a]",
-                              "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                              "-c:v", "libx264", "-preset", "superfast", "-crf", "16", "-pix_fmt", "yuv420p",
                               "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(name)], check=True)
               c.update(file=name.name, start=round(start, 1), end=round(end, 1),
                        framing=["blur" if s[2] is None else "crop" for s in layout], pauses_cut=n - 1)
@@ -641,3 +643,11 @@ jobs:
         with:
           name: clips
           path: out/*
+      - name: Share clips as links
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          files=(out/*.mp4)
+          [ ${#files[@]} -eq 0 ] && exit 0
+          gh release create "clips-${{ github.run_id }}" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "Clips ${{ github.run_number }}" --notes "Made by Clip video"
