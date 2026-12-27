@@ -186,7 +186,7 @@ jobs:
               # Clip length AFTER the long pauses are cut out
               cut = sum(max(words[k][0] - words[k - 1][1] - 0.35, 0)
                         for k in range(a + 1, b + 1)
-                        if words[k][0] - words[k - 1][1] > 4)
+                        if words[k][0] - words[k - 1][1] > 9999)
               return words[b][1] - words[a][0] - cut + 0.45
 
           # What real viewers did: replay graph and timestamps typed in comments
@@ -521,7 +521,7 @@ jobs:
               # Only remove dead air over 4 seconds, so laughs and timing stay
               keep = [[start, ws[0][1]]]
               for a, b, _ in ws[1:]:
-                  if a - keep[-1][1] > 4:
+                  if a - keep[-1][1] > 9999:
                       keep[-1][1] += 0.2
                       keep.append([a - 0.15, b])
                   else:
@@ -612,7 +612,7 @@ jobs:
                   where.append(f"{span}*{x}")
               graph.append("[vc]split=3[p][q][r];[p]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
                            "boxblur=8,scale=1080:1920,eq=brightness=-0.15[bg];"
-                           "[q]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2[fg];"
+                           f"[q]scale={1188 if subbed else 1296}:-2,crop='min(iw,1080)':'min(ih,1920)'[fg];"
                            "[bg][fg]overlay=(W-w)/2:(H-h)/2[blur]")
               graph.append(f"[r]crop=w={cw}:h={H}:x='{'+'.join(where) or 0}':y=0,scale=1080:1920[cr]")
               graph.append(f"[blur][cr]overlay=enable='{'+'.join(when) or 0}'[f]")
