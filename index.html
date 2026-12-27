@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#24163f">
+<title>Clip video</title>
+<style>
+:root{--bg:#24163f;--card:#332155;--ink:#fff8e8;--mute:#c3b5dd;--hi:#ffe500}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:20px}
+h1{font-size:2.4rem;line-height:1.1;margin:8px 0 16px;color:var(--hi)}
+label{display:block;margin:14px 0 4px;color:var(--mute)}
+input,select,button{width:100%;min-height:50px;font:inherit;border-radius:10px;border:1px solid #64508c;background:var(--card);color:var(--ink);padding:10px 12px}
+button{background:var(--hi);color:#24163f;border:0;font-weight:800;margin-top:18px}
+button:disabled{opacity:.5}
+details{margin-top:18px}summary{padding:10px 0;cursor:pointer}
+a{color:var(--hi)}
+.run{background:var(--card);border-radius:10px;padding:12px;margin-top:10px}
+.run a{display:inline-block;padding:8px 16px 8px 0}
+#msg{min-height:1.5em;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h1>Clip video</h1>
+<label for="url">Video link</label>
+<input id="url" type="url" inputmode="url" placeholder="https://youtu.be/…">
+<button id="go">Make clips</button>
+<p id="msg" role="status"></p>
+
+<details>
+<summary>Clip options</summary>
+<label for="min_score">Minimum funny score (0–100)</label>
+<input id="min_score" type="number" min="0" max="100" value="30">
+<label for="model">Model</label>
+<select id="model"><option value="qwen2.5:7b">7b (best)</option><option value="qwen2.5:3b">3b (faster)</option><option value="qwen2.5:1.5b">1.5b (fastest)</option></select>
+<label for="style">Framing</label>
+<select id="style"><option>auto</option><option>blur</option><option>crop</option></select>
+<label for="has_subs">Video already has subtitles?</label>
+<select id="has_subs"><option>auto</option><option>yes</option><option>no</option></select>
+<label for="cookies">cookies.txt (only if download fails)</label>
+<input id="cookies" type="file" accept=".txt">
+</details>
+
+<details id="setup">
+<summary>GitHub setup</summary>
+<label for="repo">Repository (owner/name)</label>
+<input id="repo" autocapitalize="off" autocomplete="off">
+<label for="file">Workflow file name</label>
+<input id="file" value="clip.yml" autocapitalize="off">
+<label for="token">Access token</label>
+<input id="token" type="password" autocomplete="off">
+<button id="save">Save setup</button>
+</details>
+
+<h2>Your runs</h2>
+<div id="runs">Add your GitHub setup to see runs.</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const get = k => { try { return localStorage.getItem(k) } catch { return null } };
+['repo','file','token'].forEach(k => { if (get(k)) $(k).value = get(k) });
+const ready = () => $('repo').value.includes('/') && $('token').value;
+const say = t => $('msg').textContent = t;
+
+async function api(path, options = {}) {
+  const r = await fetch('https://api.github.com/repos/' + $('repo').value.trim() + path, {
+    ...options,
+    cache: 'no-store',
+    headers: { Authorization: 'Bearer ' + $('token').value.trim(), Accept: 'application/vnd.github+json' }
+  });
+  if (!r.ok) throw new Error('GitHub said ' + r.status + ': ' + ((await r.json().catch(() => ({}))).message || 'request failed'));
+  const text = await r.text();
+  return text ? JSON.parse(text) : {};
+}
+const workflow = () => '/actions/workflows/' + encodeURIComponent($('file').value.trim());
+
+function link(parent, text, href) {
+  const a = document.createElement('a');
+  a.textContent = text; a.href = href; a.target = '_blank'; a.rel = 'noopener';
+  parent.append(a);
+}
+
+let timer;
+async function refresh() {
+  clearTimeout(timer);
+  if (!ready()) return;
+  try {
+    const { workflow_runs } = await api(workflow() + '/runs?per_page=5');
+    const boxes = await Promise.all(workflow_runs.map(async run => {
+      const box = document.createElement('div');
+      box.className = 'run';
+      const state = run.status !== 'completed' ? 'Working' : run.conclusion === 'success' ? 'Finished' : 'Stopped (' + run.conclusion + ')';
+      box.append(state + ', started ' + new Date(run.created_at).toLocaleString(), document.createElement('br'));
+      link(box, 'View progress', run.html_url);
+      if (run.status === 'completed') {
+        const { artifacts } = await api('/actions/runs/' + run.id + '/artifacts');
+        artifacts.filter(a => !a.expired).forEach(a => link(box, 'Download clips (zip)', run.html_url + '/artifacts/' + a.id));
+      }
+      return box;
+    }));
+    $('runs').replaceChildren(...boxes);
+    if (!boxes.length) $('runs').textContent = 'No runs yet. Paste a link above.';
+  } catch (e) { say(e.message) }
+  timer = setTimeout(refresh, 20000);
+}
+
+$('save').onclick = () => {
+  try { ['repo','file','token'].forEach(k => localStorage.setItem(k, $(k).value.trim())) } catch {}
+  say('Setup saved on this phone.');
+  $('setup').open = false;
+  refresh();
+};
+
+$('go').onclick = async () => {
+  if (!ready()) { $('setup').open = true; return say('Fill in GitHub setup first.') }
+  if (!$('url').value.trim()) return say('Paste a video link first.');
+  $('go').disabled = true;
+  say('Starting…');
+  try {
+    const inputs = {};
+    ['url','min_score','model','style','has_subs'].forEach(k => inputs[k] = $(k).value.trim());
+    const f = $('cookies').files[0];
+    if (f) {
+      const lines = (await f.text()).split('\n').filter(l => l.startsWith('# Netscape') || /youtube\.com|google\.com/.test(l));
+      const bytes = new TextEncoder().encode(lines.join('\n') + '\n');
+      inputs.cookies_b64 = btoa(Array.from(bytes, b => String.fromCharCode(b)).join(''));
+    }
+    const { default_branch } = await api('');
+    await api(workflow() + '/dispatches', { method: 'POST', body: JSON.stringify({ ref: default_branch, inputs }) });
+    say('Started. It can take a while, and you can close this page.');
+    setTimeout(refresh, 4000);
+  } catch (e) { say(e.message) }
+  $('go').disabled = false;
+};
+
+if (!ready()) $('setup').open = true;
+refresh();
+</script>
+</body>
+</html>
