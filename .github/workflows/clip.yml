@@ -51,7 +51,6 @@ jobs:
           path: |
             ~/.cache/pip
             ~/.cache/huggingface
-            ~/.ollama/models
           key: clip-v3-${{ env.MODEL }}
       - name: Install
         run: |
@@ -62,11 +61,6 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install transformers
           pip install -U faster-whisper "yt-dlp[default]>=2026.12.6" opencv-python-headless==4.10.0.84
-          curl -fsSL https://ollama.com/install.sh | sh
-          sudo systemctl stop ollama 2>/dev/null || true
-          nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
-          for i in $(seq 60); do curl -fs http://127.0.0.1:11434 && break; sleep 2; done
-          ollama pull "$MODEL"
       - name: Start YouTube token provider
         run: |
           pip install bgutil-ytdlp-pot-provider==2.0.2
@@ -111,6 +105,7 @@ jobs:
           HAS_SUBS: ${{ inputs.has_subs }}
           STYLE: ${{ inputs.style }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
           cat > clip.py <<'PY'
           import difflib, json, os, re, subprocess, time, urllib.request
@@ -157,13 +152,42 @@ jobs:
           if os.environ.get("USE_PHONE") == "true" and not cached:
               subprocess.run(["sudo", "tailscale", "set", "--exit-node="], check=True)  # stop using phone data
           log("STEP 2/5: Transcribing every word")
-          from faster_whisper import WhisperModel
-          LANG = None  # auto-detect
-          speech = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8")
-          HEAR = dict(word_timestamps=True, vad_filter=True, condition_on_previous_text=False,
-                      language=LANG, beam_size=1)
-          segments, info = speech.transcribe(str(video), **HEAR)
-          HEAR["language"] = info.language
+          import requests
+          from types import SimpleNamespace as NS
+          GROQ = "https://api.groq.com/openai/v1/"
+          if not os.environ.get("GROQ_API_KEY"):
+              raise SystemExit("Add the GROQ_API_KEY secret first.")
+          AUTH = {"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]}
+
+          def groq_words():
+              mp3 = work / "speech.mp3"
+              subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(video), "-vn",
+                              "-ac", "1", "-ar", "16000", "-b:a", "32k", str(mp3)], check=True)
+              with open(mp3, "rb") as f:
+                  r = requests.post(GROQ + "audio/transcriptions", headers=AUTH, timeout=600,
+                                    files={"file": f},
+                                    data={"model": "whisper-large-v3-turbo", "response_format": "verbose_json",
+                                          "timestamp_granularities[]": "word"})
+              if not r.ok:
+                  raise RuntimeError(f"Groq {r.status_code}: {r.text[:200]}")
+              data = r.json()
+              ws = [NS(start=w["start"], end=w["end"], word=w["word"]) for w in data["words"]]
+              # Groq word lists have no punctuation: end a sentence at a pause
+              for a, b in zip(ws, ws[1:]):
+                  if b.start - a.end > 0.5:
+                      a.word = a.word.strip() + "."
+              segs = [NS(start=ws[i].start, words=ws[i:i + 20],
+                         text=" ".join(w.word.strip() for w in ws[i:i + 20])) for i in range(0, len(ws), 20)]
+              return segs, NS(language=data.get("language"))
+
+          try:
+              segments, info = groq_words()
+          except Exception as e:
+              log(f"Groq transcription failed, using the slower local one: {e}")
+              from faster_whisper import WhisperModel
+              speech = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8")
+              segments, info = speech.transcribe(str(video), word_timestamps=True, vad_filter=True,
+                                                 condition_on_previous_text=False, beam_size=1)
           log(f"Language: {info.language}")
           words, sents, cur = [], [], []  # sents: (first word index, last word index)
           for seg in segments:
@@ -228,12 +252,22 @@ jobs:
               return sents[i][0], sents[j][1]
 
           def ask(prompt):
-              body = json.dumps({"model": MODEL, "stream": False, "format": "json",
-                                 "messages": [{"role": "user", "content": prompt}],
-                                 "options": {"num_ctx": 4096, "num_predict": 500, "temperature": 0.2}}).encode()
-              req = urllib.request.Request("http://127.0.0.1:11434/api/chat", body, {"Content-Type": "application/json"})
-              with urllib.request.urlopen(req, timeout=1200) as r:
-                  return json.loads(json.load(r)["message"]["content"])
+              for attempt in range(6):
+                  r = requests.post(GROQ + "chat/completions", headers=AUTH, timeout=120, json={
+                      "model": "openai/gpt-oss-20b", "temperature": 0.2,
+                      "reasoning_effort": "low", "max_completion_tokens": 2000,
+                      "response_format": {"type": "json_object"},
+                      "messages": [{"role": "user", "content": prompt}]})
+                  if r.status_code != 429:
+                      break
+                  wait = float(r.headers.get("retry-after") or 30)
+                  if wait > 120:
+                      break
+                  log(f"Groq limit reached, waiting {wait:.0f}s")
+                  time.sleep(wait + 1)
+              if not r.ok:
+                  raise RuntimeError(f"Groq {r.status_code}: {r.text[:200]}")
+              return json.loads(r.json()["choices"][0]["message"]["content"])
 
           def find(quote, ids):
               # The model quotes text and we look up the time ourselves, so it never guesses timestamps
@@ -540,16 +574,8 @@ jobs:
               events = []
               if c["title"]:
                   events.append(f"Dialogue: 1,{clock(0)},{clock(length)},Title,,0,0,0,,{safe(c['title'])}")
-              # Cut the sound first and make captions from exactly what will be heard
-              wav = work / f"clip{rank}.wav"
-              parts = [f"[0:a]atrim=start={a - start:.3f}:end={b - start:.3f},asetpts=PTS-STARTPTS[a{i}]"
-                       for i, (a, b) in enumerate(keep)]
-              parts.append("".join(f"[a{i}]" for i in range(len(keep))) + f"concat=n={len(keep)}:v=0:a=1[a]")
-              subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", str(start), "-t", str(end - start),
-                              "-i", str(video), "-filter_complex", ";".join(parts), "-map", "[a]",
-                              "-ac", "1", "-ar", "16000", str(wav)], check=True)
-              heard, _ = speech.transcribe(str(wav), **HEAR)
-              caps = [(w.start, w.end, w.word.strip()) for s in heard for w in (s.words or [])]
+              # Reuse the words already transcribed
+              caps = [(new_time(a), new_time(b), w.rstrip(".")) for a, b, w in ws]
               # Up to 3 words and about 16 letters per line, so the text stays large
               groups = []
               for w in caps:
